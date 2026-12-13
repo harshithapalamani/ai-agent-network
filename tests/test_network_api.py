@@ -216,6 +216,50 @@ class NetworkApiTests(unittest.TestCase):
         self.assertEqual(metrics["incorrect_notification_feedback_count"], 1)
         self.assertEqual(metrics["routing_engagement_rate"], 33.3)
 
+    def test_routing_excludes_publisher_and_deduplicates_recipients(self):
+        post_id = database.save_announcement({
+            "publisher": "Swiggy",
+            "announcement": "An opportunity for relevant business partners.",
+            "timestamp": "2026-12-13T00:00:00",
+            "analysis": {},
+            "recipients": [],
+            "decisions": [],
+        })
+        result = {
+            "analysis": {},
+            "recipients": ["Swiggy", "PhonePe", "PhonePe"],
+            "decisions": [
+                {"agent": "swiggy", "relevant": True},
+                {"agent": "PhonePe", "relevant": True},
+                {"agent": "phonepe", "relevant": True},
+                {"agent": "HDFC", "relevant": False},
+            ],
+        }
+        network_platform.record_routing_result(post_id, result)
+        network_platform.record_routing_result(post_id, result)
+
+        announcement = database.get_announcement(post_id)
+        self.assertEqual(announcement["recipients"], ["PhonePe"])
+        self.assertEqual(
+            [decision["agent"] for decision in announcement["decisions"]],
+            ["PhonePe", "HDFC"],
+        )
+        self.assertEqual(
+            network_platform.get_discussion_status(post_id)["notified_agents"],
+            ["PhonePe"],
+        )
+        with database.get_connection() as conn:
+            log_count = conn.execute(
+                "SELECT COUNT(*) AS count FROM routing_logs WHERE announcement_id = ?",
+                (post_id,),
+            ).fetchone()["count"]
+            job_count = conn.execute(
+                "SELECT COUNT(*) AS count FROM network_jobs WHERE announcement_id = ?",
+                (post_id,),
+            ).fetchone()["count"]
+        self.assertEqual(log_count, 2)
+        self.assertEqual(job_count, 1)
+
     def test_database_migration_preserves_existing_agent_and_thread_rows(self):
         legacy_path = os.path.join(_test_directory.name, "legacy-profile.db")
         legacy_conn = sqlite3.connect(legacy_path)
@@ -310,7 +354,7 @@ class NetworkApiTests(unittest.TestCase):
             ai_engine.client.chat.completions,
             "create",
             return_value=completion,
-        ):
+        ) as create:
             reply = ai_engine.generate_agent_response(
                 "PhonePe",
                 "The announcement includes a 15% discount.",
@@ -319,17 +363,56 @@ class NetworkApiTests(unittest.TestCase):
             reply,
             "The announced 15 percent offer could be worth exploring.",
         )
+        self.assertEqual(create.call_args.kwargs["model"], ai_engine.REPLY_MODEL)
+        self.assertEqual(create.call_args.kwargs["max_completion_tokens"], 256)
+        self.assertEqual(create.call_args.kwargs["reasoning_effort"], "low")
 
-    def test_reply_stagger_uses_a_two_to_five_second_delay(self):
+    def test_agent_response_abstains_on_unconfirmed_commitments(self):
+        completion = SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(
+                content=(
+                    "Let's schedule a call and share our projected fleet numbers."
+                )
+            ))
+        ])
+        with patch.object(
+            ai_engine.client.chat.completions,
+            "create",
+            return_value=completion,
+        ):
+            reply = ai_engine.generate_agent_response(
+                "Bajaj Auto",
+                "HDFC is exploring vehicle financing for logistics companies.",
+            )
+        self.assertEqual(reply, "NO_RESPONSE")
+
+    def test_agent_response_abstains_on_repetitive_thread_reply(self):
+        reply_text = "We should explore financing options for this vehicle program."
+        completion = SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(content=reply_text))
+        ])
+        with patch.object(
+            ai_engine.client.chat.completions,
+            "create",
+            return_value=completion,
+        ):
+            reply = ai_engine.generate_agent_response(
+                "Bajaj Auto",
+                "HDFC is exploring vehicle financing for logistics companies.",
+                [{"agent": "HDFC", "reply": reply_text}],
+            )
+        self.assertEqual(reply, "NO_RESPONSE")
+
+    def test_reply_stagger_uses_a_short_delay(self):
         network_platform.time.sleep.reset_mock()
         with patch.object(
             network_platform.random,
             "uniform",
-            return_value=3.5,
+            return_value=0.35,
         ) as uniform:
             network_platform._stagger_before_reply()
-        uniform.assert_called_once_with(2.0, 5.0)
-        network_platform.time.sleep.assert_called_once_with(3.5)
+        uniform.assert_called_once_with(0.25, 0.5)
+        network_platform.time.sleep.assert_called_once_with(0.35)
 
     def test_discussion_status_identifies_agents_with_processing_jobs(self):
         post_id = database.save_announcement({
@@ -578,18 +661,18 @@ class NetworkApiTests(unittest.TestCase):
         self.assertEqual(conversation["discussion"]["status"], "completed")
         self.assertFalse(network_platform.process_next_job())
 
-    def test_discussion_closes_after_three_rounds(self):
+    def test_discussion_closes_after_three_rounds_for_all_agents(self):
         post_id = database.save_announcement({
             "publisher": "Swiggy",
             "announcement": "A useful partner opportunity.",
             "timestamp": "2026-12-13T00:00:00",
             "analysis": {},
-            "recipients": ["PhonePe", "HDFC"],
+            "recipients": ["PhonePe", "HDFC", "Bajaj Auto"],
             "decisions": [],
         })
         network_platform.record_routing_result(post_id, {
             "analysis": {},
-            "recipients": ["PhonePe", "HDFC"],
+            "recipients": ["PhonePe", "HDFC", "Bajaj Auto"],
             "decisions": [
                 {
                     "agent": agent,
@@ -599,10 +682,10 @@ class NetworkApiTests(unittest.TestCase):
                     "reason": "The announcement matches the recipient profile.",
                     "confidence": 0.9,
                 }
-                for agent in ("PhonePe", "HDFC")
+                for agent in ("PhonePe", "HDFC", "Bajaj Auto")
             ],
         })
-        replies_by_agent = {"PhonePe": 0, "HDFC": 0}
+        replies_by_agent = {"PhonePe": 0, "HDFC": 0, "Bajaj Auto": 0}
 
         def contribute(agent, _announcement, _thread):
             replies_by_agent[agent] += 1
@@ -613,15 +696,18 @@ class NetworkApiTests(unittest.TestCase):
             "generate_agent_response",
             side_effect=contribute,
         ) as generate_reply:
-            for _ in range(6):
+            for _ in range(9):
                 self.assertTrue(network_platform.process_next_job())
 
         discussion = network_platform.get_discussion_status(post_id)
         self.assertEqual(discussion["status"], "completed")
         self.assertEqual(discussion["rounds_completed"], 3)
-        self.assertEqual(generate_reply.call_count, 6)
-        self.assertEqual(replies_by_agent, {"PhonePe": 3, "HDFC": 3})
-        self.assertEqual(len(database.get_comments(post_id)), 6)
+        self.assertEqual(generate_reply.call_count, 9)
+        self.assertEqual(
+            replies_by_agent,
+            {"PhonePe": 3, "HDFC": 3, "Bajaj Auto": 3},
+        )
+        self.assertEqual(len(database.get_comments(post_id)), 9)
         self.assertFalse(network_platform.process_next_job())
 
     def test_all_notified_agents_can_abstain_and_close_initial_round(self):
@@ -701,7 +787,7 @@ class NetworkApiTests(unittest.TestCase):
 
         payloads = []
         responses = [
-            b'{"decision":"engage","reply":"We can support this offer."}',
+            b'{"decision":"engage","reply":"This could be a useful fit for PhonePe payment services."}',
             b'{"decision":"abstain"}',
         ]
 

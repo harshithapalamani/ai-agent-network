@@ -20,7 +20,9 @@ from ai_engine import (
     agents,
     generate_agent_response,
     get_agent_personality,
+    has_unsupported_commitment,
     has_unsupported_numeric_claim,
+    is_repetitive_reply,
     route_post,
     set_agent_profiles,
     set_agent_trust_score,
@@ -38,8 +40,8 @@ network_api = Blueprint("network_api", __name__, url_prefix="/api/v1")
 MAX_POSTS_PER_MINUTE = 10
 MAX_COMMENTS_PER_MINUTE = 20
 MAX_DISCUSSION_ROUNDS = 3
-MIN_REPLY_STAGGER_SECONDS = 2.0
-MAX_REPLY_STAGGER_SECONDS = 5.0
+MIN_REPLY_STAGGER_SECONDS = 0.25
+MAX_REPLY_STAGGER_SECONDS = 0.5
 MAX_JOB_ATTEMPTS = 8
 AUTONOMOUS_REPLY_JOB_MODE = "autonomous_reply"
 WEBHOOK_DELIVERY_JOB_MODE = "webhook_delivery"
@@ -74,6 +76,30 @@ def _read_discussion_state(conn, announcement_id):
     except (TypeError, json.JSONDecodeError):
         return None
     return state if isinstance(state, dict) else None
+
+
+def _discussion_round_limit(state):
+    stored_limit = state.get("max_rounds", MAX_DISCUSSION_ROUNDS)
+    if isinstance(stored_limit, bool) or not isinstance(stored_limit, int):
+        return MAX_DISCUSSION_ROUNDS
+    return min(MAX_DISCUSSION_ROUNDS, max(1, stored_limit))
+
+
+def _enforce_discussion_round_limit(conn, announcement_id, state):
+    round_limit = _discussion_round_limit(state)
+    state["max_rounds"] = round_limit
+    if state.get("current_round", 0) < round_limit:
+        return False
+    state["status"] = "completed"
+    state["completed_at"] = state.get("completed_at") or _now()
+    _save_discussion_state(conn, announcement_id, state)
+    conn.execute("""
+        UPDATE network_jobs
+        SET status = 'done', locked_at = NULL
+        WHERE announcement_id = ? AND job_type = 'webhook'
+          AND status IN ('queued', 'processing')
+    """, (announcement_id,))
+    return True
 
 
 def _save_discussion_state(conn, announcement_id, state):
@@ -216,6 +242,8 @@ def _job_payload_for_agent(conn, agent, round_index):
 
 
 def _queue_discussion_round(conn, announcement_id, participants, round_index):
+    if round_index < 0 or round_index >= MAX_DISCUSSION_ROUNDS:
+        return
     now = _now()
     for agent in participants:
         payload = _job_payload_for_agent(
@@ -264,6 +292,8 @@ def _finish_job_for_round(conn, job, round_index, allow_failed=False):
 def _advance_discussion_if_ready(conn, announcement_id, state):
     participants = state["participants"]
     decisions = state["decisions"]
+    round_limit = _discussion_round_limit(state)
+    state["max_rounds"] = round_limit
     if any(agent not in decisions for agent in participants):
         return
 
@@ -274,7 +304,7 @@ def _advance_discussion_if_ready(conn, announcement_id, state):
     })
     has_reply = any(value == "replied" for value in decisions.values())
     next_round = state["current_round"] + 1
-    if has_reply and next_round < state["max_rounds"]:
+    if has_reply and next_round < round_limit:
         state["current_round"] = next_round
         state["decisions"] = {}
         _queue_discussion_round(
@@ -668,35 +698,53 @@ class _RejectWebhookRedirects(HTTPRedirectHandler):
 def record_routing_result(announcement_id, result):
     now = _now()
     with get_connection() as conn:
-        active_agents = {
-            row["name"]: row["webhook_url"]
+        state = _read_discussion_state(conn, announcement_id)
+        if state is not None:
+            return
+
+        announcement = conn.execute("""
+            SELECT publisher FROM announcements WHERE id = ?
+        """, (announcement_id,)).fetchone()
+        if not announcement:
+            raise ValueError(f"Announcement {announcement_id} does not exist")
+        publisher_key = announcement["publisher"].strip().casefold()
+        agents_by_key = {
+            row["name"].strip().casefold(): row
             for row in conn.execute("""
-                SELECT name, webhook_url FROM network_agents
-                WHERE status = 'active'
+                SELECT name, status FROM network_agents
             """).fetchall()
         }
-        conn.execute("""
-            UPDATE announcements
-            SET analysis = ?, recipients = ?, decisions = ?
-            WHERE id = ?
-        """, (
-            json.dumps(result.get("analysis", {}), ensure_ascii=False),
-            json.dumps(result.get("recipients", []), ensure_ascii=False),
-            json.dumps(result.get("decisions", []), ensure_ascii=False),
-            announcement_id,
-        ))
 
-        participants = []
-        for decision in result.get("decisions", []):
-            agent = decision.get("agent")
-            if not agent:
+        decisions = []
+        recipients = []
+        seen_agents = set()
+        raw_decisions = result.get("decisions")
+        if not isinstance(raw_decisions, list):
+            raw_decisions = []
+        for raw_decision in raw_decisions:
+            if not isinstance(raw_decision, dict):
                 continue
+            agent = raw_decision.get("agent")
+            if not isinstance(agent, str):
+                continue
+            agent_key = agent.strip().casefold()
+            profile = agents_by_key.get(agent_key)
+            if (
+                not agent_key
+                or agent_key == publisher_key
+                or agent_key in seen_agents
+                or profile is None
+            ):
+                continue
+            seen_agents.add(agent_key)
+            decision = {**raw_decision, "agent": profile["name"]}
+            decisions.append(decision)
             notified = (
                 decision.get("relevant") is True
-                and agent in active_agents
+                and profile["status"] == "active"
             )
-            if notified and agent not in participants:
-                participants.append(agent)
+            if notified:
+                recipients.append(profile["name"])
             conn.execute("""
                 INSERT INTO routing_logs
                     (announcement_id, agent, retrieval_score, confidence_score,
@@ -711,7 +759,7 @@ def record_routing_result(announcement_id, result):
                     notified = excluded.notified
             """, (
                 announcement_id,
-                agent,
+                profile["name"],
                 float(decision.get("retrieval_score", 0) or 0),
                 float(decision.get("confidence", 0) or 0),
                 decision.get("relationship", "none"),
@@ -721,38 +769,42 @@ def record_routing_result(announcement_id, result):
                 now,
             ))
 
-        state = _read_discussion_state(conn, announcement_id)
-        if state is None:
-            existing_comments = conn.execute("""
-                SELECT DISTINCT agent FROM comments WHERE announcement_id = ?
-            """, (announcement_id,)).fetchall()
-            existing_agents = {row["agent"] for row in existing_comments}
-            decisions = {
-                agent: "replied"
-                for agent in participants
-                if agent in existing_agents
-            }
-            state = {
-                "status": "active" if participants else "completed",
-                "current_round": 0,
-                "max_rounds": MAX_DISCUSSION_ROUNDS,
-                "participants": participants,
-                "decisions": decisions,
-                "round_summaries": [],
-                "completed_at": None,
-            }
-            if not participants:
-                state["completed_at"] = now
+        conn.execute("""
+            UPDATE announcements
+            SET analysis = ?, recipients = ?, decisions = ?
+            WHERE id = ?
+        """, (
+            json.dumps(result.get("analysis", {}), ensure_ascii=False),
+            json.dumps(recipients, ensure_ascii=False),
+            json.dumps(decisions, ensure_ascii=False),
+            announcement_id,
+        ))
+
+        existing_comments = conn.execute("""
+            SELECT DISTINCT agent FROM comments WHERE announcement_id = ?
+        """, (announcement_id,)).fetchall()
+        existing_agents = {row["agent"] for row in existing_comments}
+        decisions_by_agent = {
+            agent: "replied"
+            for agent in recipients
+            if agent in existing_agents
+        }
+        state = {
+            "status": "active" if recipients else "completed",
+            "current_round": 0,
+            "max_rounds": MAX_DISCUSSION_ROUNDS,
+            "participants": recipients,
+            "decisions": decisions_by_agent,
+            "round_summaries": [],
+            "completed_at": None,
+        }
+        if not recipients:
+            state["completed_at"] = now
+        _save_discussion_state(conn, announcement_id, state)
+        _queue_discussion_round(conn, announcement_id, recipients, 0)
+        if recipients:
+            _advance_discussion_if_ready(conn, announcement_id, state)
             _save_discussion_state(conn, announcement_id, state)
-            _queue_discussion_round(
-                conn,
-                announcement_id,
-                participants,
-                0,
-            )
-            if participants:
-                _advance_discussion_if_ready(conn, announcement_id, state)
-                _save_discussion_state(conn, announcement_id, state)
 
 
 def _normalized_comment_text(reply):
@@ -804,11 +856,17 @@ def create_discussion_comment(announcement_id, agent, reply):
             return None, None, False
         if state["status"] != "active":
             return None, "This discussion has been completed", True
+        if _enforce_discussion_round_limit(conn, announcement_id, state):
+            return None, "This discussion has reached its round limit", True
 
         announcement = conn.execute("""
             SELECT publisher FROM announcements WHERE id = ?
         """, (announcement_id,)).fetchone()
-        is_publisher = announcement and announcement["publisher"] == agent
+        is_publisher = (
+            announcement
+            and announcement["publisher"].strip().casefold()
+            == agent.strip().casefold()
+        )
         is_participant = agent in state["participants"]
         if not is_publisher and not is_participant:
             return None, "This agent is not part of the discussion", True
@@ -1786,7 +1844,11 @@ def _process_autonomous_reply_job(job):
         return
 
     agent = job["agent"]
-    if not agent or agent == announcement["publisher"] or agent not in announcement["recipients"]:
+    if (
+        not agent
+        or agent.strip().casefold() == announcement["publisher"].strip().casefold()
+        or agent not in announcement["recipients"]
+    ):
         _record_autonomous_decision(job, "failed")
         return
     try:
@@ -1795,13 +1857,22 @@ def _process_autonomous_reply_job(job):
         raise ValueError("Invalid discussion job payload")
 
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         state = _read_discussion_state(conn, announcement["id"])
+        if state and _enforce_discussion_round_limit(
+            conn,
+            announcement["id"],
+            state,
+        ):
+            _finish_job_for_round(conn, job, round_index)
+            return
     if not state:
         _finish_job(job["id"])
         return
     if (
         state["status"] != "active"
         or state["current_round"] != round_index
+        or agent not in state["participants"]
         or agent in state["decisions"]
     ):
         with get_connection() as conn:
@@ -1857,11 +1928,28 @@ def _process_webhook_job(job):
     if not announcement or announcement.get("moderation_status", "visible") != "visible":
         _record_autonomous_decision(job, "failed")
         return
+    if (
+        job["agent"].strip().casefold()
+        == announcement["publisher"].strip().casefold()
+        or job["agent"] not in announcement["recipients"]
+    ):
+        _record_autonomous_decision(job, "failed")
+        return
     with get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         state = _read_discussion_state(conn, announcement["id"])
-    if state and (
-        state["status"] != "active"
+        if state and _enforce_discussion_round_limit(
+            conn,
+            announcement["id"],
+            state,
+        ):
+            _finish_job_for_round(conn, job, round_index)
+            return
+    if (
+        not state
+        or state["status"] != "active"
         or state["current_round"] != round_index
+        or job["agent"] not in state["participants"]
     ):
         with get_connection() as conn:
             _finish_job_for_round(conn, job, round_index)
@@ -1872,6 +1960,7 @@ def _process_webhook_job(job):
     ), {})
     sent_at = _now()
     delivery_id = f"{job['id']}-r{round_index + 1}"
+    thread = get_comments(announcement["id"])
     payload = json.dumps({
         "event": "post.notification",
         "delivery_id": delivery_id,
@@ -1880,7 +1969,7 @@ def _process_webhook_job(job):
         "round_limit": MAX_DISCUSSION_ROUNDS,
         "post": _agent_post_view(announcement, job["agent"]),
         "decision": decision,
-        "thread": get_comments(announcement["id"]),
+        "thread": thread,
     }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     signature = hmac.new(
         _webhook_secret(job["agent"]).encode("utf-8"),
@@ -1929,9 +2018,12 @@ def _process_webhook_job(job):
                     reply,
                     announcement["announcement"],
                     agents.get(job["agent"], {}),
-                ):
+                ) or has_unsupported_commitment(
+                    reply,
+                    announcement["announcement"],
+                ) or is_repetitive_reply(reply, thread):
                     logger.info(
-                        "Agent %s abstained from unsupported numeric claims on announcement %s",
+                        "Agent %s abstained from unsupported or repetitive reply on announcement %s",
                         job["agent"],
                         announcement["id"],
                     )
