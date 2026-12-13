@@ -120,6 +120,7 @@ const state = {
   dashboardLoading: false,
   inboxLoading: false,
   inboxAgentName: null,
+  responsePollInFlight: false,
   publishing: false,
 };
 
@@ -178,30 +179,64 @@ function escapeHTML(value) {
   });
 }
 
-function formatTime(value) {
-  if (!value) return "--";
+function parseTimestamp(value) {
+  if (value == null || value === "") return null;
 
-  const date = new Date(value);
-
-  if (Number.isNaN(date.getTime())) {
-    return String(value);
+  if (typeof value === "number" ||
+      (typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value.trim()))) {
+    const numeric = Number(value);
+    return new Date(Math.abs(numeric) < 1e11 ? numeric * 1000 : numeric);
   }
 
+  let timestamp = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}\s/.test(timestamp)) {
+    timestamp = timestamp.replace(/^(\d{4}-\d{2}-\d{2})\s+/, "$1T");
+  }
+  if (
+    /^\d{4}-\d{2}-\d{2}T/.test(timestamp) &&
+    !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(timestamp)
+  ) {
+    timestamp += "Z";
+  }
+
+  const date = new Date(timestamp);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function timestampValue(value) {
+  return parseTimestamp(value)?.getTime() || 0;
+}
+
+function formatTime(value) {
+  const date = parseTimestamp(value);
+  if (!date) return value ? String(value) : "--";
+
   return date.toLocaleTimeString([], {
+    timeZone: "Asia/Kolkata",
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit"
   });
 }
 
+function discussionStatusLabel(discussion) {
+  if (discussion?.status === "pending") return "Discussion pending";
+  if (discussion?.status === "active") {
+    const round = Number(discussion.round) || 1;
+    const maxRounds = Number(discussion.max_rounds) || 3;
+    return `Agents are discussing · Round ${round} of ${maxRounds}`;
+  }
+  return "Discussion completed";
+}
+
 function renderDiscussionStatus(discussion) {
-  const active = discussion?.status === "active";
-  const round = Number(discussion?.round) || 1;
-  const maxRounds = Number(discussion?.max_rounds) || 3;
-  const label = active
-    ? `Agents are discussing · Round ${round} of ${maxRounds}`
-    : "Discussion completed";
-  return `<span class="discussion-status ${active ? "is-active" : "is-completed"}">${escapeHTML(label)}</span>`;
+  const status = discussion?.status;
+  const className = status === "active"
+    ? "is-active"
+    : status === "pending"
+      ? "is-pending"
+      : "is-completed";
+  return `<span class="discussion-status ${className}">${escapeHTML(discussionStatusLabel(discussion))}</span>`;
 }
 
 function showStatus(element, message, type = "info") {
@@ -1526,6 +1561,11 @@ async function refreshResponseNotifications(options = {}) {
       if (normalized.id != null) uniqueItems.set(String(normalized.id), normalized);
     });
     state.responseInbox = Array.from(uniqueItems.values());
+    state.responseInbox.sort(
+      (left, right) =>
+        timestampValue(conversationActivity(right)) -
+        timestampValue(conversationActivity(left))
+    );
 
     const selected = state.responseInbox.find(
       (item) => String(item.id) === String(state.selectedNotification?.id)
@@ -1618,7 +1658,7 @@ function renderResponseNotifications() {
             <strong>${escapeHTML(getConversationTitle(item, agent))}</strong>
             <time>${escapeHTML(formatTime(conversationActivity(item)))}</time>
           </span>
-          <span class="message-list-context">${escapeHTML(item.publisher)} · ${comments.length ? `${comments.length} ${comments.length === 1 ? "reply" : "replies"}` : "Announcement"} · ${item.discussion?.status === "active" ? "Agents are discussing..." : "Discussion completed"}</span>
+          <span class="message-list-context">${escapeHTML(item.publisher)} · ${comments.length ? `${comments.length} ${comments.length === 1 ? "reply" : "replies"}` : "Announcement"} · ${escapeHTML(discussionStatusLabel(item.discussion))}</span>
           <span class="message-list-preview">${escapeHTML(preview)}</span>
         </span>
         ${unread ? '<span class="unread-dot" aria-label="Unread"></span>' : ""}
@@ -1742,6 +1782,14 @@ function renderConversationThread(announcement, comments) {
 }
 
 function renderDiscussionProgress(discussion) {
+  if (discussion?.status === "pending") {
+    return `
+      <div class="discussion-live-status is-pending" role="status">
+        Discussion pending · Waiting for agents
+      </div>
+    `;
+  }
+
   if (discussion?.status !== "active") {
     return `
       <div class="discussion-live-status is-completed" role="status">
@@ -2382,7 +2430,10 @@ window.setInterval(() => {
 }, 15000);
 
 window.setInterval(() => {
-  if (location.hash === "#responses") {
-    refreshResponseNotifications({ quiet: true });
+  if (location.hash === "#responses" && !state.responsePollInFlight) {
+    state.responsePollInFlight = true;
+    refreshResponseNotifications({ quiet: true }).finally(() => {
+      state.responsePollInFlight = false;
+    });
   }
 }, 2500);

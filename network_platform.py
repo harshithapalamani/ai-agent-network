@@ -102,6 +102,17 @@ def _enforce_discussion_round_limit(conn, announcement_id, state):
     return True
 
 
+def _activate_discussion_if_pending(conn, announcement_id, state, agent, round_index):
+    if (
+        state
+        and state.get("status") == "pending"
+        and state.get("current_round") == round_index
+        and agent in state.get("participants", [])
+    ):
+        state["status"] = "active"
+        _save_discussion_state(conn, announcement_id, state)
+
+
 def _save_discussion_state(conn, announcement_id, state):
     conn.execute("""
         INSERT INTO network_metadata (key, value)
@@ -122,7 +133,7 @@ def get_discussion_status(announcement_id):
                 WHERE announcement_id = ? AND job_type = 'webhook'
                   AND status = 'processing'
             """, (announcement_id,)).fetchall()
-            if state and state["status"] == "active"
+            if state and state["status"] in {"pending", "active"}
             else []
         )
     if not state:
@@ -151,11 +162,14 @@ def get_discussion_status(announcement_id):
             and job["agent"] in state.get("participants", [])
         ):
             processing_agents.add(job["agent"])
+    status = state["status"]
+    if status == "pending" and processing_agents:
+        status = "active"
     return {
-        "status": state["status"],
+        "status": status,
         "round": (
             state["current_round"] + 1
-            if state["status"] == "active"
+            if status in {"pending", "active"}
             else len(state.get("round_summaries", []))
         ),
         "rounds_completed": len(state.get("round_summaries", [])),
@@ -790,7 +804,7 @@ def record_routing_result(announcement_id, result):
             if agent in existing_agents
         }
         state = {
-            "status": "active" if recipients else "completed",
+            "status": "pending" if recipients else "completed",
             "current_round": 0,
             "max_rounds": MAX_DISCUSSION_ROUNDS,
             "participants": recipients,
@@ -854,7 +868,7 @@ def create_discussion_comment(announcement_id, agent, reply):
         state = _read_discussion_state(conn, announcement_id)
         if state is None:
             return None, None, False
-        if state["status"] != "active":
+        if state["status"] not in {"pending", "active"}:
             return None, "This discussion has been completed", True
         if _enforce_discussion_round_limit(conn, announcement_id, state):
             return None, "This discussion has reached its round limit", True
@@ -889,6 +903,8 @@ def create_discussion_comment(announcement_id, agent, reply):
             VALUES (?, ?, ?, ?)
         """, (announcement_id, agent, reply, _now()))
         comment_id = cursor.lastrowid
+        if state["status"] == "pending":
+            state["status"] = "active"
         if is_participant:
             round_index = state["current_round"]
             state["decisions"][agent] = "replied"
@@ -1866,6 +1882,13 @@ def _process_autonomous_reply_job(job):
         ):
             _finish_job_for_round(conn, job, round_index)
             return
+        _activate_discussion_if_pending(
+            conn,
+            announcement["id"],
+            state,
+            agent,
+            round_index,
+        )
     if not state:
         _finish_job(job["id"])
         return
@@ -1945,6 +1968,13 @@ def _process_webhook_job(job):
         ):
             _finish_job_for_round(conn, job, round_index)
             return
+        _activate_discussion_if_pending(
+            conn,
+            announcement["id"],
+            state,
+            job["agent"],
+            round_index,
+        )
     if (
         not state
         or state["status"] != "active"

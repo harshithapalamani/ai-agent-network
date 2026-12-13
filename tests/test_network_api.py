@@ -447,6 +447,72 @@ class NetworkApiTests(unittest.TestCase):
         status = network_platform.get_discussion_status(post_id)
         self.assertEqual(status["typing_agents"], ["PhonePe"])
 
+    def test_discussion_replies_are_available_while_active(self):
+        post_id = database.save_announcement({
+            "publisher": "Swiggy",
+            "announcement": "An opportunity for relevant business partners.",
+            "timestamp": "2026-12-13T00:00:00+00:00",
+            "analysis": {},
+            "recipients": ["PhonePe", "HDFC"],
+            "decisions": [],
+        })
+        network_platform.record_routing_result(post_id, {
+            "analysis": {},
+            "recipients": ["PhonePe", "HDFC"],
+            "decisions": [
+                {"agent": agent, "relevant": True}
+                for agent in ("PhonePe", "HDFC")
+            ],
+        })
+        self.assertEqual(
+            network_platform.get_discussion_status(post_id)["status"],
+            "pending",
+        )
+
+        def contribute(agent, _announcement, _thread):
+            self.assertEqual(
+                network_platform.get_discussion_status(post_id)["status"],
+                "active",
+            )
+            return "A useful contribution." if agent == "PhonePe" else "NO_RESPONSE"
+
+        with patch.object(
+            network_platform,
+            "generate_agent_response",
+            side_effect=contribute,
+        ):
+            self.assertTrue(network_platform.process_next_job())
+            conversation = self.client.get(
+                "/api/conversations/PhonePe"
+            ).get_json()[0]
+            self.assertEqual(conversation["discussion"]["status"], "active")
+            self.assertEqual(len(conversation["comments"]), 1)
+            self.assertTrue(network_platform.process_next_job())
+
+        self.assertEqual(
+            network_platform.get_discussion_status(post_id)["status"],
+            "completed",
+        )
+
+    def test_published_announcement_timestamp_is_utc(self):
+        routing_result = {
+            "analysis": {},
+            "recipients": [],
+            "decisions": [],
+        }
+        with patch.object(
+            application,
+            "route_post",
+            return_value=routing_result,
+        ):
+            response = self.client.post("/api/announcements", json={
+                "publisher": "Swiggy",
+                "announcement": "A unique test announcement timestamp.",
+            })
+
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(response.get_json()["timestamp"].endswith("+00:00"))
+
     def test_legacy_inbox_notifies_post_author_of_replies(self):
         post_id = database.save_announcement({
             "publisher": "Flipkart",

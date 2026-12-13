@@ -1,6 +1,6 @@
 import os
 from flask import Flask, request, jsonify, render_template
-from datetime import datetime
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -239,7 +239,7 @@ def publish_announcement():
         item = {
             "publisher": publisher,
             "announcement": post,
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "analysis": result["analysis"],
             "recipients": result["recipients"],
             "decisions": result["decisions"]
