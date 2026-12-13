@@ -437,5 +437,3 @@ def _start_local_worker():
 if __name__ == "__main__":
     _start_local_worker()
     app.run(debug=True, use_reloader=False)
-else:
-    _start_local_worker()
