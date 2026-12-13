@@ -422,5 +422,18 @@ def conversations(company):
     return jsonify(result)
 
 
+def _start_local_worker():
+    from threading import Thread
+    from network_worker import run_worker
+
+    worker = Thread(
+        target=run_worker,
+        name="asama-network-worker",
+        daemon=True,
+    )
+    worker.start()
+
+
 if __name__ == "__main__":
+    _start_local_worker()
     app.run(debug=True, use_reloader=False)

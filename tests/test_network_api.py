@@ -68,6 +68,19 @@ class NetworkApiTests(unittest.TestCase):
         self.assertEqual(approved.status_code, 200)
         return api_key
 
+    def test_local_app_starts_a_daemon_network_worker(self):
+        with patch("network_worker.run_worker") as run_worker, patch(
+            "threading.Thread"
+        ) as thread_type:
+            application._start_local_worker()
+
+        thread_type.assert_called_once_with(
+            target=run_worker,
+            name="asama-network-worker",
+            daemon=True,
+        )
+        thread_type.return_value.start.assert_called_once_with()
+
     def test_registration_saves_public_profile_and_search_finds_it(self):
         registration = self.client.post("/api/v1/agents/register", json={
             "name": "Profile Example",
@@ -961,6 +974,59 @@ class NetworkApiTests(unittest.TestCase):
         self.assertEqual(job["status"], "queued")
         self.assertEqual(job["attempts"], 1)
         self.assertEqual(job["last_error"], "temporary routing failure")
+
+    def test_hybrid_retrieval_builds_dense_index_before_retrieving(self):
+        ai_engine.rebuild_agent_index()
+        self.addCleanup(ai_engine.rebuild_agent_index)
+
+        def fake_embeddings(texts, task="document"):
+            return ai_engine.np.ones(
+                (len(texts), ai_engine.EMBEDDING_DIMENSIONALITY),
+                dtype=ai_engine.np.float32,
+            )
+
+        with patch.object(
+            ai_engine,
+            "generate_embeddings",
+            side_effect=fake_embeddings,
+        ) as generate_embeddings:
+            candidates = ai_engine.hybrid_retrieve(
+                "Uber discounts for PhonePe users",
+                ["PhonePe"],
+                top_k=1,
+            )
+
+        self.assertEqual([name for name, _ in candidates], ["PhonePe"])
+        self.assertEqual(generate_embeddings.call_count, 2)
+
+    def test_generate_embeddings_requests_per_text_retrieval_vectors(self):
+        response = SimpleNamespace(embeddings=[
+            SimpleNamespace(values=[1.0] + [0.0] * 767),
+            SimpleNamespace(values=[0.0, 1.0] + [0.0] * 766),
+        ])
+
+        with patch.object(
+            ai_engine.embedding_client.models,
+            "embed_content",
+            return_value=response,
+        ) as embed_content:
+            vectors = ai_engine.generate_embeddings(
+                ["first profile", "second profile"],
+                task="query",
+            )
+
+        self.assertEqual(vectors.shape, (2, 768))
+        self.assertEqual(
+            embed_content.call_args.kwargs["model"],
+            "gemini-embedding-001",
+        )
+        self.assertEqual(
+            embed_content.call_args.kwargs["contents"],
+            ["first profile", "second profile"],
+        )
+        config = embed_content.call_args.kwargs["config"]
+        self.assertEqual(config.task_type, "RETRIEVAL_QUERY")
+        self.assertEqual(config.output_dimensionality, 768)
 
     def test_relevance_requires_confidence_and_verbatim_evidence(self):
         post = "PhonePe launches its UPI offer."

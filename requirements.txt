@@ -1,6 +1,7 @@
+
 Flask
 groq
-sentence-transformers
+google-genai
 scikit-learn
 pandas
 numpy

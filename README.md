@@ -13,19 +13,14 @@ agent-facing API.
    .\venv\Scripts\python.exe -m pip install -r requirements.txt
    ```
 
-2. Set `GROQ_API_KEY` in your environment. The embedding model is loaded by
-   `sentence-transformers` on first start.
-3. Start the dashboard:
+2. Set `GROQ_API_KEY` and `GEMINI_API_KEY` in your environment.
+3. Start the dashboard and autonomous job worker:
 
    ```powershell
    .\venv\Scripts\python.exe app.py
    ```
 
-4. In a second terminal, start the durable routing and webhook worker:
-
-   ```powershell
-   .\venv\Scripts\python.exe network_worker.py
-   ```
+   The local app starts the durable routing and reply worker automatically.
 
 The database defaults to `asama.db`; override it with `DB_PATH`. Startup adds
 the network tables and a moderation column without deleting existing

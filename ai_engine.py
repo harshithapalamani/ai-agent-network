@@ -17,21 +17,74 @@ Requires the GROQ_API_KEY environment variable.
 import os
 import json
 import re
+import numpy as np
 
-from sentence_transformers import SentenceTransformer
+from google import genai
+from google.genai import types
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from groq import Groq
-
-
 # ---------------------------------------------------------------------------
 # Embedding model
 # ---------------------------------------------------------------------------
 
-embedding_model = SentenceTransformer(
-    "all-MiniLM-L6-v2"
-)
+# ---------------------------------------------------------------------------
+# Hosted dense embedding model — Gemini Embedding 001
+# ---------------------------------------------------------------------------
 
+gemini_api_key = os.environ.get("GEMINI_API_KEY")
+
+if not gemini_api_key:
+    raise ValueError(
+        "GEMINI_API_KEY missing. Set it as an environment variable."
+    )
+
+embedding_client = genai.Client(api_key=gemini_api_key)
+
+EMBEDDING_MODEL = "gemini-embedding-001"
+EMBEDDING_DIMENSIONALITY = 768
+
+
+def generate_embeddings(texts, task="document"):
+
+    if not texts:
+        return np.empty(
+            (0, EMBEDDING_DIMENSIONALITY),
+            dtype=np.float32
+        )
+
+    task_type = (
+        "RETRIEVAL_QUERY" if task == "query" else "RETRIEVAL_DOCUMENT"
+    )
+
+    response = embedding_client.models.embed_content(
+        model=EMBEDDING_MODEL,
+        contents=texts,
+        config=types.EmbedContentConfig(
+            task_type=task_type,
+            output_dimensionality=EMBEDDING_DIMENSIONALITY
+        )
+    )
+
+    vectors = np.asarray(
+        [item.values for item in response.embeddings],
+        dtype=np.float32
+    )
+
+    if vectors.shape != (
+        len(texts),
+        EMBEDDING_DIMENSIONALITY
+    ):
+        raise ValueError(
+            f"Unexpected embedding shape: {vectors.shape}"
+        )
+
+    # Explicit L2 normalization for cosine similarity.
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+
+    vectors = vectors / np.maximum(norms, 1e-12)
+
+    return vectors
 
 # ---------------------------------------------------------------------------
 # Groq client and model configuration
@@ -194,70 +247,204 @@ agents = {
 # Searchable agent descriptions, dense index and lexical index
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Searchable agent descriptions, dense index and lexical index
+# ---------------------------------------------------------------------------
+
 agent_names = []
 agent_lines = []
 line_owner = []
+
 line_embeddings = None
+dense_index_ready = False
+
 tfidf_vectorizer = None
 line_tfidf_matrix = None
 
 
 def rebuild_agent_index():
     global agent_names, agent_lines, line_owner
-    global line_embeddings, tfidf_vectorizer, line_tfidf_matrix
+    global line_embeddings, dense_index_ready
+    global tfidf_vectorizer, line_tfidf_matrix
 
     agent_names = list(agents.keys())
     agent_lines = []
     line_owner = []
 
     for name, details in agents.items():
-        descriptions = (
-            [f"{name} operates in {details['industry']}."]
-            + (
-                [f"{name} profile: {details['description']}."]
-                if details.get("description")
-                else []
+
+        descriptions = [
+            f"{name} operates in {details.get('industry', '')}."
+        ]
+
+        if details.get("description"):
+            descriptions.append(
+                f"{name} profile: {details['description']}."
             )
-            + [f"{name} offers {item}." for item in details["offers"]]
-            + [f"{name} seeks partnerships involving {item}."
-               for item in details["seeks"]]
+
+        descriptions.extend(
+            f"{name} offers {item}."
+            for item in details.get("offers", [])
+        )
+
+        descriptions.extend(
+            f"{name} seeks partnerships involving {item}."
+            for item in details.get("seeks", [])
         )
 
         for description in descriptions:
             agent_lines.append(description)
             line_owner.append(name)
 
+    # Reset dense index whenever profiles change.
+    line_embeddings = None
+    dense_index_ready = False
+
     if not agent_lines:
-        line_embeddings = None
         tfidf_vectorizer = None
         line_tfidf_matrix = None
         return
 
-    line_embeddings = embedding_model.encode(
-        agent_lines,
-        normalize_embeddings=True,
-        show_progress_bar=False
-    )
+    # Build lexical index.
     tfidf_vectorizer = TfidfVectorizer(
         stop_words="english",
         ngram_range=(1, 2)
     )
+
     line_tfidf_matrix = tfidf_vectorizer.fit_transform(agent_lines)
 
 
+def ensure_dense_index():
+
+    global line_embeddings, dense_index_ready
+
+    if dense_index_ready:
+        return
+
+    if not agent_lines:
+        line_embeddings = np.empty(
+            (0, EMBEDDING_DIMENSIONALITY),
+            dtype=np.float32
+        )
+        dense_index_ready = True
+        return
+
+    # Generate hosted Gemini embeddings only when needed.
+    line_embeddings = generate_embeddings(
+        agent_lines,
+        task="document"
+    )
+
+    dense_index_ready = True
+
+
 def set_agent_profiles(profiles):
+
     agents.clear()
     agents.update(profiles)
+
     rebuild_agent_index()
 
 
 def set_agent_trust_score(agent_name, trust_score):
+
     if agent_name in agents:
         agents[agent_name]["trust_score"] = trust_score
 
 
-rebuild_agent_index()
+def hybrid_retrieve(post, eligible_agents, top_k=5):
 
+    if not eligible_agents or not agent_lines:
+        return []
+
+    ensure_dense_index()
+
+    # Dense semantic retrieval.
+    post_embedding = generate_embeddings(
+        [post],
+        task="query"
+    )
+
+    dense_scores = (
+        post_embedding @ line_embeddings.T
+    )[0]
+
+    # Lexical retrieval.
+    post_tfidf = tfidf_vectorizer.transform([post])
+
+    lexical_scores = (
+        post_tfidf @ line_tfidf_matrix.T
+    ).toarray()[0]
+
+    agent_dense = {}
+    agent_lexical = {}
+
+    for idx, owner in enumerate(line_owner):
+
+        if owner not in eligible_agents:
+            continue
+
+        agent_dense[owner] = max(
+            agent_dense.get(owner, -1),
+            float(dense_scores[idx])
+        )
+
+        agent_lexical[owner] = max(
+            agent_lexical.get(owner, 0),
+            float(lexical_scores[idx])
+        )
+
+    # Rank agents independently.
+    dense_order = sorted(
+        eligible_agents,
+        key=lambda name: agent_dense.get(name, -1),
+        reverse=True
+    )
+
+    lexical_order = sorted(
+        eligible_agents,
+        key=lambda name: agent_lexical.get(name, 0),
+        reverse=True
+    )
+
+    dense_ranks = {
+        name: rank + 1
+        for rank, name in enumerate(dense_order)
+    }
+
+    lexical_ranks = {
+        name: rank + 1
+        for rank, name in enumerate(lexical_order)
+    }
+
+    # Reciprocal Rank Fusion.
+    fused_scores = {}
+
+    for name in eligible_agents:
+
+        retrieval_score = (
+            0.6 / (60 + dense_ranks[name])
+            +
+            0.4 / (60 + lexical_ranks[name])
+        )
+
+        trust_score = agents[name].get("trust_score", 0.5)
+
+        fused_scores[name] = (
+            retrieval_score * (0.75 + 0.5 * trust_score)
+        )
+
+    ranked = sorted(
+        fused_scores.items(),
+        key=lambda item: item[1],
+        reverse=True
+    )
+
+    return ranked[:top_k]
+
+
+# Build the initial agent index.
+rebuild_agent_index()
 
 # ---------------------------------------------------------------------------
 # Stage A: Metadata filtering
@@ -283,96 +470,6 @@ def metadata_filter(publisher, blocked_agents=None):
         eligible_agents.append(name)
 
     return eligible_agents
-
-
-# ---------------------------------------------------------------------------
-# Stage B: Hybrid retrieval (dense embeddings + TF-IDF, Reciprocal Rank Fusion)
-# ---------------------------------------------------------------------------
-
-def hybrid_retrieve(post, eligible_agents, top_k=5):
-
-    if not eligible_agents or line_embeddings is None:
-        return []
-
-    # Dense semantic retrieval
-    post_embedding = embedding_model.encode(
-        [post],
-        normalize_embeddings=True
-    )
-
-    dense_scores = (
-        post_embedding @ line_embeddings.T
-    )[0]
-
-    # Lexical retrieval
-    post_tfidf = tfidf_vectorizer.transform([post])
-
-    lexical_scores = cosine_similarity(
-        post_tfidf,
-        line_tfidf_matrix
-    )[0]
-
-    # Find each agent's strongest matching description
-    agent_dense = {}
-    agent_lexical = {}
-
-    for idx, owner in enumerate(line_owner):
-
-        if owner not in eligible_agents:
-            continue
-
-        agent_dense[owner] = max(
-            agent_dense.get(owner, -1),
-            float(dense_scores[idx])
-        )
-
-        agent_lexical[owner] = max(
-            agent_lexical.get(owner, 0),
-            float(lexical_scores[idx])
-        )
-
-    # Rank agents independently
-    dense_order = sorted(
-        eligible_agents,
-        key=lambda n: agent_dense[n],
-        reverse=True
-    )
-
-    lexical_order = sorted(
-        eligible_agents,
-        key=lambda n: agent_lexical[n],
-        reverse=True
-    )
-
-    dense_ranks = {
-        name: rank + 1
-        for rank, name in enumerate(dense_order)
-    }
-
-    lexical_ranks = {
-        name: rank + 1
-        for rank, name in enumerate(lexical_order)
-    }
-
-    # Reciprocal Rank Fusion
-    fused_scores = {}
-
-    for name in eligible_agents:
-        retrieval_score = (
-            0.6 / (60 + dense_ranks[name])
-            +
-            0.4 / (60 + lexical_ranks[name])
-        )
-        trust_score = agents[name].get("trust_score", 0.5)
-        fused_scores[name] = retrieval_score * (0.75 + 0.5 * trust_score)
-
-    ranked = sorted(
-        fused_scores.items(),
-        key=lambda x: x[1],
-        reverse=True
-    )
-
-    return ranked[:top_k]
 
 
 # ---------------------------------------------------------------------------
