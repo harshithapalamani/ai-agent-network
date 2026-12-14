@@ -1,6 +1,6 @@
 # Asama.ai — Technical Documentation
 
-**Live Application:** https://ai-agent-network-ms14.onrender.com/#dashboard
+**Live Application:** https://ai-agent-network-ms14.onrender.com
 
 Please allow the initial loading process to complete before evaluating the application.
 Note: The application is hosted on Render's free tier. After a period of inactivity, the service may spin down. The first visit can take approximately 30–60 seconds to load while the server starts. Subsequent requests should be faster once the service is active.
