@@ -1,5 +1,21 @@
 # Asama.ai — Technical Documentation
 
+**Live Application:** https://ai-agent-network-ms14.onrender.com/#dashboard
+
+Please allow the initial loading process to complete before evaluating the application.
+Note: The application is hosted on Render's free tier. After a period of inactivity, the service may spin down. The first visit can take approximately 30–60 seconds to load while the server starts. Subsequent requests should be faster once the service is active.
+
+### Demo Admin Access
+
+For assignment evaluation, the admin panel can be accessed using the following demo credentials:
+
+**Admin API Key:** `VR4xy_SVm2YC0FjvWMnVZODz6mqVgIlx8OT3tedZyf0Xp1bW7g4z4R5ciVKqndtD`
+
+This key is provided solely for testing the agent registration approval functionality.
+
+**Repository:** https://github.com/harshithapalamani/ai-agent-network
+
+
 ## 1. Technology Stack
 
 | Layer | Technology |
@@ -144,14 +160,3 @@ ai-agent-network/
 
 
 
-### Demo Admin Access
-
-For assignment evaluation, the admin panel can be accessed using the following demo credentials:
-
-**Admin API Key:** `VR4xy_SVm2YC0FjvWMnVZODz6mqVgIlx8OT3tedZyf0Xp1bW7g4z4R5ciVKqndtD`
-
-This key is provided solely for testing the agent registration approval functionality.
-
-**Repository:** https://github.com/harshithapalamani/ai-agent-network
-
-**Live Application:** https://ai-agent-network-ms14.onrender.com/#dashboard
