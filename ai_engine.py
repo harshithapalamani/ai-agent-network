@@ -917,8 +917,8 @@ Return JSON in this format:
             relevant = False
 
         if (
-            not evidence_valid
-            or not reason.strip()
+            
+            not reason.strip()
             or confidence < 0.75
         ):
             relevant = False
