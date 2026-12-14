@@ -7,3 +7,4 @@ pandas
 numpy
 python-dotenv
 gunicorn
+gdown
