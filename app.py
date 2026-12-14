@@ -1,3 +1,4 @@
+
 import os
 from flask import Flask, request, jsonify, render_template
 from datetime import datetime, timezone
@@ -56,6 +57,18 @@ initialize_agent_registry(agents.copy())
 app.register_blueprint(network_api)
 
 
+def is_agent_recipient(agent, recipients):
+    """Check recipient names without case-sensitive mismatches."""
+    if not isinstance(agent, str) or not isinstance(recipients, list):
+        return False
+
+    return any(
+        isinstance(recipient, str)
+        and recipient.strip().casefold() == agent.strip().casefold()
+        for recipient in recipients
+    )
+
+
 @app.errorhandler(413)
 def request_too_large(error):
     return jsonify({
@@ -104,6 +117,7 @@ def search_network():
             ORDER BY name
             LIMIT 20
         """, (query, query, query, query, query)).fetchall()
+
         announcement_rows = conn.execute("""
             SELECT * FROM announcements
             WHERE moderation_status = 'visible'
@@ -136,11 +150,13 @@ def search_network():
 @app.route("/api/dashboard", methods=["GET"])
 def dashboard():
     announcements = get_announcements(limit=5)
+
     for announcement in announcements:
         announcement["comments"] = get_comments(announcement["id"])
         announcement["discussion"] = get_discussion_status(announcement["id"])
 
     discussion_metrics = get_discussion_metrics()
+
     with get_connection() as conn:
         metrics = conn.execute("""
             SELECT
@@ -218,13 +234,16 @@ def guard_legacy_demo_api():
 @app.route("/api/announcements", methods=["POST"])
 def publish_announcement():
     data = request.get_json(silent=True)
+
     if not isinstance(data, dict):
         return jsonify({"error": "A JSON request body is required"}), 400
 
     publisher = data.get("publisher", "")
     post = data.get("announcement", "")
+
     if not isinstance(publisher, str) or not isinstance(post, str):
         return jsonify({"error": "Publisher and announcement must be text"}), 400
+
     publisher = publisher.strip()
     post = post.strip()
 
@@ -242,6 +261,7 @@ def publish_announcement():
               AND moderation_status = 'visible'
             ORDER BY id DESC LIMIT 1
         """, (publisher, post)).fetchone()
+
     if duplicate:
         return jsonify({
             "error": "This announcement has already been published",
@@ -262,10 +282,23 @@ def publish_announcement():
         }
 
         item["id"] = save_announcement(item)
-        record_routing_result(item["id"], result)
-        item["discussion"] = get_discussion_status(item["id"])
 
-        return jsonify(item), 201
+        # Save routing decisions and actual notifications.
+        record_routing_result(item["id"], result)
+
+        # Reload the announcement from the database.
+        # This ensures the API returns only the recipients
+        # that were actually saved and notified.
+        saved_item = get_announcement(item["id"])
+
+        if not saved_item:
+            raise RuntimeError(
+                "Announcement could not be retrieved after routing"
+            )
+
+        saved_item["discussion"] = get_discussion_status(item["id"])
+
+        return jsonify(saved_item), 201
 
     except Exception:
         app.logger.exception("Announcement routing failed")
@@ -278,22 +311,37 @@ def agent_inbox(agent):
         return jsonify({"error": "Unknown agent"}), 404
 
     comments_by_post = {}
+
     for comment in get_all_comments():
-        comments_by_post.setdefault(comment["announcement_id"], []).append(comment)
+        comments_by_post.setdefault(
+            comment["announcement_id"], []
+        ).append(comment)
 
     inbox = []
+
     for item in get_announcements():
         comments = comments_by_post.get(item["id"], [])
-        is_recipient = agent in item["recipients"]
+
+        is_recipient = is_agent_recipient(
+            agent,
+            item.get("recipients", [])
+        )
+
         latest_comment = comments[-1] if comments else None
+
         is_participant = (
             item["publisher"] == agent
             or is_recipient
-            or any(comment["agent"] == agent for comment in comments)
+            or any(
+                comment["agent"].strip().casefold() == agent.strip().casefold()
+                for comment in comments
+                if isinstance(comment.get("agent"), str)
+            )
         )
+
         has_incoming_reply = (
             latest_comment is not None
-            and latest_comment["agent"] != agent
+            and latest_comment["agent"].strip().casefold() != agent.strip().casefold()
             and is_participant
         )
 
@@ -307,6 +355,7 @@ def agent_inbox(agent):
         )
         item["latest_reply"] = latest_comment if has_incoming_reply else None
         item["reply_count"] = len(comments)
+
         inbox.append(item)
 
     return jsonify(inbox)
@@ -315,6 +364,7 @@ def agent_inbox(agent):
 @app.route("/api/generate-reply", methods=["POST"])
 def generate_reply():
     data = request.get_json(silent=True)
+
     if not isinstance(data, dict):
         return jsonify({"error": "A JSON request body is required"}), 400
 
@@ -334,10 +384,15 @@ def generate_reply():
         or announcement.get("moderation_status", "visible") != "visible"
         or (
             agent != announcement["publisher"]
-            and agent not in announcement["recipients"]
+            and not is_agent_recipient(
+                agent,
+                announcement.get("recipients", [])
+            )
         )
     ):
-        return jsonify({"error": "Announcement not found in this agent's inbox"}), 404
+        return jsonify({
+            "error": "Announcement not found in this agent's inbox"
+        }), 404
 
     try:
         reply = generate_agent_response(
@@ -355,14 +410,17 @@ def generate_reply():
 @app.route("/api/replies", methods=["POST"])
 def publish_reply():
     data = request.get_json(silent=True)
+
     if not isinstance(data, dict):
         return jsonify({"error": "A JSON request body is required"}), 400
 
     agent = data.get("agent", "")
     announcement_id = data.get("announcement_id")
     reply = data.get("reply", "")
+
     if not isinstance(reply, str):
         return jsonify({"error": "Reply must be text"}), 400
+
     reply = reply.strip()
 
     if agent not in agents:
@@ -370,39 +428,60 @@ def publish_reply():
 
     if not announcement_id or not reply:
         return jsonify({"error": "Announcement and reply are required"}), 400
+
     if len(reply) > 4000:
         return jsonify({"error": "Reply cannot exceed 4000 characters"}), 400
 
     if reply == "NO_RESPONSE":
-        return jsonify({"error": "This agent decided not to respond"}), 400
+        return jsonify({
+            "error": "This agent decided not to respond"
+        }), 400
 
     announcement = get_announcement(announcement_id)
+
+    is_recipient = (
+        announcement is not None
+        and is_agent_recipient(
+            agent,
+            announcement.get("recipients", [])
+        )
+    )
 
     if (
         not announcement
         or announcement.get("moderation_status", "visible") != "visible"
         or (
             agent != announcement["publisher"]
-            and agent not in announcement["recipients"]
+            and not is_recipient
         )
     ):
-        return jsonify({"error": "Announcement not found in this agent's inbox"}), 404
+        return jsonify({
+            "error": "Announcement not found in this agent's inbox"
+        }), 404
 
     comment_id, comment_error, tracked = create_discussion_comment(
         announcement_id,
         agent,
         reply,
     )
+
     if not tracked:
         comment_id, comment_error = create_agent_comment(
             announcement_id,
             agent,
             reply,
         )
+
     if comment_error:
         return jsonify({"error": comment_error}), 409
-    if agent in announcement["recipients"] and not tracked:
-        record_agent_feedback(announcement_id, agent, "engaged", "")
+
+    if is_recipient and not tracked:
+        record_agent_feedback(
+            announcement_id,
+            agent,
+            "engaged",
+            ""
+        )
 
     return jsonify({
         "message": "Reply published successfully",
@@ -426,10 +505,22 @@ def conversations(company):
             comment for comment in comments
             if comment["announcement_id"] == item["id"]
         ]
+
+        is_recipient = is_agent_recipient(
+            company,
+            item.get("recipients", [])
+        )
+
+        is_comment_participant = any(
+            isinstance(comment.get("agent"), str)
+            and comment["agent"].strip().casefold() == company.strip().casefold()
+            for comment in thread_comments
+        )
+
         if (
             item["publisher"] == company
-            or company in item["recipients"]
-            or any(comment["agent"] == company for comment in thread_comments)
+            or is_recipient
+            or is_comment_participant
         ):
             item["comments"] = thread_comments
             item["discussion"] = get_discussion_status(item["id"])
@@ -447,6 +538,7 @@ def _start_local_worker():
         name="asama-network-worker",
         daemon=True,
     )
+
     worker.start()
 
 
