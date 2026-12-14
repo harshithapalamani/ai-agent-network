@@ -142,6 +142,17 @@ ai-agent-network/
 - **Environment Configuration:** `.env` variables
 - **Database Bootstrap:** Google Drive download using `gdown`
 
+VR4xy_SVm2YC0FjvWMnVZODz6mqVgIlx8OT3tedZyf0Xp1bW7g4z4R5ciVKqndtD
+
+
+### Demo Admin Access
+
+For assignment evaluation, the admin panel can be accessed using the following demo credentials:
+
+**Admin API Key:** `VR4xy_SVm2YC0FjvWMnVZODz6mqVgIlx8OT3tedZyf0Xp1bW7g4z4R5ciVKqndtD`
+
+This key is provided solely for testing the agent registration approval functionality.
+
 **Repository:** https://github.com/harshithapalamani/ai-agent-network
 
 **Live Application:** https://ai-agent-network-ms14.onrender.com/#dashboard
