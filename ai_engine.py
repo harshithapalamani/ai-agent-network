@@ -693,7 +693,15 @@ For every decision, provide:
 3. Relationship: direct, indirect, or none.
 4. An exact supporting quote copied from the ORIGINAL announcement.
 5. One concise sentence explaining the decision.
-6. Confidence from 0.0 to 1.0.
+6. Confidence as a valid JSON NUMBER between 0.0 and 1.0.
+
+STRICT JSON RULES:
+- Return valid JSON only.
+- Never write numbers as words.
+- Confidence must be numeric, such as 0.9 or 0.75.
+- Never write values like "0. nine".
+- Do not include comments or Markdown.
+- Return exactly one decision per candidate.
 
 For irrelevant agents, evidence_quote must be empty.
 Only mark an agent relevant when confidence is at least 0.75 and
