@@ -651,6 +651,26 @@ The company is explicitly involved in the announcement.
 
 IMPORTANT INDIRECT RELEVANCE RULE:
 
+EVIDENCE QUOTE REQUIREMENT:
+
+For every relevant agent, evidence_quote is mandatory.
+
+The quote must be copied exactly from the original announcement.
+It can be a short phrase identifying the opportunity or target
+partner category. It does not need to mention the candidate by name.
+
+Examples:
+- Bajaj Auto: "automobile manufacturers"
+- HDFC: "vehicle financing"
+- Swiggy: "logistics providers"
+- Uber: "sustainable transportation"
+
+If the announcement contains a clear matching opportunity,
+you MUST provide the corresponding exact phrase as evidence.
+
+Never leave evidence_quote empty for a relevant decision.
+For irrelevant decisions, use an empty string.
+
 A company can be indirectly relevant even when it is not
 explicitly named in the announcement.
 
