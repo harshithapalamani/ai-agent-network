@@ -5,6 +5,22 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import gdown
+
+DB_PATH = os.getenv("DB_PATH", "asama.db")
+DRIVE_FILE_ID = "1UDiD7H6aN7WqJQOTxSVxxIT8ZxuPulTZ"
+
+if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0:
+    print("Downloading existing Asama database from Google Drive...")
+    gdown.download(
+        id=DRIVE_FILE_ID,
+        output=DB_PATH,
+        quiet=False
+    )
+
+    if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0:
+        raise RuntimeError("Database download from Google Drive failed")
+
 from ai_engine import (
     agents,
     generate_agent_response,
