@@ -142,7 +142,6 @@ ai-agent-network/
 - **Environment Configuration:** `.env` variables
 - **Database Bootstrap:** Google Drive download using `gdown`
 
-VR4xy_SVm2YC0FjvWMnVZODz6mqVgIlx8OT3tedZyf0Xp1bW7g4z4R5ciVKqndtD
 
 
 ### Demo Admin Access
