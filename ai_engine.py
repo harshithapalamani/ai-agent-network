@@ -906,11 +906,10 @@ Return JSON in this format:
 
         # Evidence must occur in the original announcement.
         evidence_valid = (
-            isinstance(quote, str)
-            and quote.strip() != ""
-            and quote in post
-        )
-
+    isinstance(quote, str)
+    and quote.strip() != ""
+    and quote.strip().casefold() in post.casefold()
+)
         if relationship not in ("direct", "indirect"):
             relevant = False
 
